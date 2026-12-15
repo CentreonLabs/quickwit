@@ -747,3 +747,32 @@ retention:
   - `weeks`, `week`, `w`
   - `months`, `month`, `M` -- a month is defined as `30.44 days`
   - `years`, `year`, `y` -- a year is defined as `365.25 days`
+
+### Retention tagged on a split
+
+A partition of an index can have a retention shorter than `retention.period`. The janitor reads it from the `_retention_secs` tag of each split, in seconds.
+
+To tag the splits, map a `_retention_secs` field of type `u64` and put it in the `partition_key`. Each partition then holds the documents of one value, and its splits carry the tag `_retention_secs:<seconds>`.
+
+```yaml
+doc_mapping:
+  field_mappings:
+    - name: _retention_secs
+      type: u64
+      stored: false
+  partition_key: _retention_secs
+```
+
+The janitor marks a published split for deletion when `now() - split.time_range.end >= _retention_secs`. It runs on the `retention.schedule` of the index, after the retention policy, so the index needs a retention policy. A split follows the retention policy of the index only when:
+
+- it has no `_retention_secs` value, or more than one;
+- its value is not an unsigned integer;
+- it comes from the overflow partition, which an indexer uses when it exceeds `max_num_partitions`.
+
+The `QW_TAGGED_RETENTION_MODE` environment variable of the janitor sets the behavior:
+
+| Value     | Behavior |
+| --------- | -------- |
+| `off`     | The tag is ignored. This is the default. |
+| `dry-run` | The janitor logs the splits it would mark for deletion. |
+| `on`      | The janitor marks the expired splits for deletion. |
