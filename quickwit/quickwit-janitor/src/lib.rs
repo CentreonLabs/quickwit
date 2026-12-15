@@ -34,6 +34,7 @@ mod retention_policy_execution;
 pub use janitor_service::JanitorService;
 
 use crate::actors::{DeleteTaskService, GarbageCollector, RetentionPolicyExecutor};
+use crate::retention_policy_execution::TaggedRetentionMode;
 
 #[derive(utoipa::OpenApi)]
 #[openapi(components(schemas(SplitInfo)))]
@@ -55,7 +56,13 @@ pub async fn start_janitor_service(
     let garbage_collector = GarbageCollector::new(metastore.clone(), storage_resolver.clone());
     let (_, garbage_collector_handle) = universe.spawn_builder().spawn(garbage_collector);
 
-    let retention_policy_executor = RetentionPolicyExecutor::new(metastore.clone());
+    let tagged_retention_mode = quickwit_common::get_from_env(
+        "QW_TAGGED_RETENTION_MODE",
+        TaggedRetentionMode::default(),
+        false,
+    );
+    let retention_policy_executor = RetentionPolicyExecutor::new(metastore.clone())
+        .with_tagged_retention_mode(tagged_retention_mode);
     let (_, retention_policy_executor_handle) =
         universe.spawn_builder().spawn(retention_policy_executor);
     let delete_task_service_handle = if run_delete_task_service {
