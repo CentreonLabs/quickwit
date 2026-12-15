@@ -27,7 +27,9 @@ use quickwit_proto::types::IndexUid;
 use serde::Serialize;
 use tracing::{debug, error, info};
 
-use crate::retention_policy_execution::run_execute_retention_policy;
+use crate::retention_policy_execution::{
+    TaggedRetentionMode, run_execute_retention_policy, run_execute_tagged_retention,
+};
 
 const RUN_INTERVAL: Duration = Duration::from_hours(1);
 
@@ -41,6 +43,8 @@ pub struct RetentionPolicyExecutorCounters {
 
     /// The number of expired splits.
     pub num_expired_splits: usize,
+
+    pub num_tagged_expired_splits: usize,
 }
 
 #[derive(Debug)]
@@ -59,6 +63,7 @@ pub struct RetentionPolicyExecutor {
     /// Caches retention configs by index UID to distinguish recreated indexes.
     index_configs: HashMap<IndexUid, IndexConfig>,
     counters: RetentionPolicyExecutorCounters,
+    tagged_retention_mode: TaggedRetentionMode,
 }
 
 impl RetentionPolicyExecutor {
@@ -67,7 +72,16 @@ impl RetentionPolicyExecutor {
             metastore,
             index_configs: HashMap::new(),
             counters: RetentionPolicyExecutorCounters::default(),
+            tagged_retention_mode: TaggedRetentionMode::default(),
         }
+    }
+
+    pub fn with_tagged_retention_mode(
+        mut self,
+        tagged_retention_mode: TaggedRetentionMode,
+    ) -> Self {
+        self.tagged_retention_mode = tagged_retention_mode;
+        self
     }
 
     /// Indexes refresh Loop handler logic.
@@ -219,6 +233,19 @@ impl Handler<Execute> for RetentionPolicyExecutor {
                 error!(index_id=%message.index_uid.index_id, error=?error, "Failed to execute the retention policy on the index.")
             }
         }
+        let tagged_execution_result = run_execute_tagged_retention(
+            message.index_uid.clone(),
+            self.metastore.clone(),
+            self.tagged_retention_mode,
+            ctx,
+        )
+        .await;
+        match tagged_execution_result {
+            Ok(split_ids) => self.counters.num_tagged_expired_splits += split_ids.len(),
+            Err(error) => {
+                error!(index_id=%message.index_uid.index_id, error=?error, "failed to execute the tagged retention on the index")
+            }
+        }
 
         if let Ok(next_interval) = retention_policy.duration_until_next_evaluation() {
             info!(index_id=?index_config.index_id, scheduled_in=?next_interval, "retention-policy-schedule-operation");
@@ -246,12 +273,14 @@ fn compute_deleted_indexes<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::ops::RangeInclusive;
 
     use mockall::Sequence;
     use quickwit_actors::Universe;
     use quickwit_common::ServiceStream;
     use quickwit_config::{HumanDuration, RetentionPolicy};
+    use quickwit_doc_mapper::tag_pruning::TagFilterAst;
     use quickwit_metastore::{
         IndexMetadata, ListSplitsRequestExt, ListSplitsResponseExt, Split, SplitMetadata,
         SplitState,
@@ -498,6 +527,69 @@ mod tests {
         assert_eq!(counters.num_expired_splits, 0);
 
         universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_retention_executor_runs_tagged_retention() -> anyhow::Result<()> {
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore
+            .expect_list_indexes_metadata()
+            .times(..)
+            .returning(|_list_indexes_request| {
+                let indexes_metadata = make_indexes(&[("index-1", Some("1 hour"))]);
+                Ok(ListIndexesMetadataResponse::for_test(indexes_metadata))
+            });
+        mock_metastore
+            .expect_list_splits()
+            .times(2..=4)
+            .returning(|list_splits_request| {
+                let query = list_splits_request.deserialize_list_splits_query().unwrap();
+                assert_eq!(query.split_states, &[SplitState::Published]);
+                let Some(tags_filter) = query.tags else {
+                    return Ok(ServiceStream::empty());
+                };
+                assert_eq!(
+                    tags_filter,
+                    TagFilterAst::Tag {
+                        is_present: true,
+                        tag: "_retention_secs!".to_string(),
+                    }
+                );
+                let mut expired_split = make_split("split-1", Some(1000..=5000));
+                expired_split.split_metadata.tags = BTreeSet::from_iter([
+                    "_retention_secs!".to_string(),
+                    "_retention_secs:3600".to_string(),
+                ]);
+                let mut untagged_split = make_split("split-2", Some(1000..=5000));
+                untagged_split.split_metadata.tags =
+                    BTreeSet::from_iter(["_retention_secs!".to_string()]);
+                let splits_response =
+                    ListSplitsResponse::try_from_splits(vec![expired_split, untagged_split])
+                        .unwrap();
+                Ok(ServiceStream::from(vec![Ok(splits_response)]))
+            });
+        mock_metastore
+            .expect_mark_splits_for_deletion()
+            .times(1..=2)
+            .returning(|mark_splits_for_deletion_request| {
+                assert_eq!(mark_splits_for_deletion_request.split_ids, ["split-1"]);
+                Ok(EmptyResponse {})
+            });
+
+        let retention_policy_executor =
+            RetentionPolicyExecutor::new(MetastoreServiceClient::from_mock(mock_metastore))
+                .with_tagged_retention_mode(TaggedRetentionMode::On);
+        let universe = Universe::with_accelerated_time();
+        let (_mailbox, handle) = universe.spawn_builder().spawn(retention_policy_executor);
+
+        universe.sleep(shift_time_by()).await;
+        let counters = handle.process_pending_and_observe().await.state;
+        assert_eq!(counters.num_execution_passes, 1);
+        assert_eq!(counters.num_expired_splits, 0);
+        assert_eq!(counters.num_tagged_expired_splits, 1);
+        universe.assert_quit().await;
+
         Ok(())
     }
 
