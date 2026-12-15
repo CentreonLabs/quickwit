@@ -32,7 +32,7 @@ mod vrl_processing;
 
 pub use doc_processor::{DocProcessor, DocProcessorCounters};
 pub use index_serializer::IndexSerializer;
-pub use indexer::{Indexer, IndexerCounters};
+pub use indexer::{Indexer, IndexerCounters, OTHER_PARTITION_ID};
 pub use indexing_pipeline::{DrainPipeline, IndexingPipeline, IndexingPipelineParams};
 pub use indexing_service::{
     DrainAllPipelines, INDEXING_DIR_NAME, IndexingService, IndexingServiceCounters,
