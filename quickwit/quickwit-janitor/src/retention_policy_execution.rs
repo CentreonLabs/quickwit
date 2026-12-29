@@ -130,7 +130,7 @@ pub async fn run_execute_tagged_retention(
     if mode == TaggedRetentionMode::Off {
         return Ok(Vec::new());
     }
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = now_unix_timestamp_secs();
     let query = ListSplitsQuery::for_index(index_uid.clone())
         .with_split_state(SplitState::Published)
         .with_tags_filter(TagFilterAst::Tag {
@@ -361,7 +361,7 @@ mod tests {
         "#;
         let test_sandbox =
             TestSandbox::create("test-tagged-retention", doc_mapping_yaml, "{}", &[]).await?;
-        let ten_days_ago = OffsetDateTime::now_utc().unix_timestamp() - 10 * 86_400;
+        let ten_days_ago = now_unix_timestamp_secs() - 10 * 86_400;
         test_sandbox
             .add_documents(vec![
                 json!({
