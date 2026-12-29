@@ -114,7 +114,7 @@ pub(crate) static PUBLISHED_SPLIT_SIZE_BYTES: LazyHistogram = lazy_histogram!(
 
 pub(crate) static TIME_TO_SEARCH_SECONDS: LazyHistogram = lazy_histogram!(
     name: "time_to_search_seconds",
-    description: "Time elapsed between the reception of documents by the ingest API and the publication of the split containing them, when they become searchable. Recorded once per publish for the earliest newly published document. Ingest v2 only.",
+    description: "Time elapsed between the reception of documents by the ingest API, or by the NATS stream, and the publication of the split containing them, when they become searchable. Recorded once per publish for the earliest newly published document. Ingest v2 and NATS sources only.",
     subsystem: "indexing",
     // Dense around typical commit timeouts (5s, 30s, 60s), sparse in the tail.
     buckets: vec![

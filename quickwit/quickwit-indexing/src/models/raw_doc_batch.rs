@@ -22,7 +22,8 @@ use quickwit_metrics::GaugeGuard;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawDoc {
     pub doc: Bytes,
-    /// Time at which the ingest API received the doc, in milliseconds since the Unix epoch.
+    /// Time at which the ingest API or the NATS stream received the doc, in milliseconds since the
+    /// Unix epoch.
     pub arrival_timestamp_millis_opt: Option<i64>,
 }
 
