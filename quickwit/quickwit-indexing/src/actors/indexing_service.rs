@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -23,8 +24,8 @@ use bytesize::ByteSize;
 use futures::TryStreamExt;
 use itertools::Itertools;
 use quickwit_actors::{
-    Actor, ActorContext, ActorExitStatus, ActorHandle, ActorState, Handler, Healthz, Mailbox,
-    Observation,
+    Actor, ActorContext, ActorExitStatus, ActorHandle, ActorState, DeferableReplyHandler, Handler,
+    Healthz, Mailbox, Observation,
 };
 use quickwit_cluster::Cluster;
 use quickwit_common::pubsub::EventBroker;
@@ -42,6 +43,7 @@ use quickwit_metastore::{
     ListIndexesMetadataResponseExt, ListSplitsQuery, ListSplitsRequestExt, ListSplitsResponseExt,
     SplitMetadata, SplitState,
 };
+use quickwit_proto::GrpcServiceError;
 use quickwit_proto::indexing::{
     ApplyIndexingPlanRequest, ApplyIndexingPlanResponse, IndexingError, IndexingPipelineId,
     IndexingTask, MergePipelineId, PipelineMetrics,
@@ -51,15 +53,18 @@ use quickwit_proto::metastore::{
     ListIndexesMetadataRequest, ListSplitsRequest, MetastoreResult, MetastoreService,
     MetastoreServiceClient,
 };
-use quickwit_proto::types::{IndexId, IndexUid, IndexingPlanId, NodeId, PipelineUid, ShardId};
+use quickwit_proto::types::{
+    DocMappingUid, IndexId, IndexUid, IndexingPlanId, NodeId, PipelineUid, ShardId,
+};
 use quickwit_storage::StorageResolver;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
-use super::merge_pipeline::{MergePipeline, MergePipelineParams};
+use super::merge_pipeline::{MergePipeline, MergePipelineParams, RestartWithParams};
 use super::{FinishPendingMergesAndShutdownPipeline, MergePlanner, MergeSchedulerService};
+use crate::actors::indexing_pipeline::{DrainPipeline, SUPERVISE_INTERVAL};
 use crate::docs_clustering::Fingerprinter;
 use crate::models::{DetachIndexingPipeline, DetachMergePipeline, ObservePipeline, SpawnPipeline};
 use crate::source::{AssignShards, Assignment};
@@ -88,6 +93,7 @@ pub struct IndexingServiceCounters {
 struct MergePipelineHandle {
     mailbox: Mailbox<MergePlanner>,
     handle: ActorHandle<MergePipeline>,
+    doc_mapping_uid: DocMappingUid,
 }
 
 struct IndexingPipelineHandle {
@@ -95,6 +101,10 @@ struct IndexingPipelineHandle {
     mailbox: Mailbox<IndexingPipeline>,
     handle: ActorHandle<IndexingPipeline>,
 }
+
+/// Reply callback of a pending `DrainAllPipelines` request, along with the
+/// pipelines it still waits on.
+type DrainAllWaiter = (Vec<PipelineUid>, Box<dyn FnOnce(()) + Send + Sync>);
 
 /// The indexing service is (single) actor service running on indexer and in charge
 /// of executing the indexing plans received from the control plane.
@@ -112,6 +122,16 @@ pub struct IndexingService {
     ingester_pool: IngesterPool,
     storage_resolver: StorageResolver,
     indexing_pipelines: HashMap<PipelineUid, IndexingPipelineHandle>,
+    /// Detached pipelines draining before their teardown. They exit on their
+    /// own and are reaped by the supervise loop.
+    draining_pipelines: Vec<IndexingPipelineHandle>,
+    /// Pending `DrainAllPipelines` replies, completed by the supervise loop
+    /// once the tracked pipelines have exited.
+    drain_all_waiters: Vec<DrainAllWaiter>,
+    drain_timeout: Duration,
+    /// Whether the whole service is draining ahead of shutdown: no new
+    /// pipeline may be spawned, whatever the requester.
+    draining: bool,
     latest_indexing_plan_id: IndexingPlanId,
     counters: IndexingServiceCounters,
     max_concurrent_split_uploads: usize,
@@ -176,6 +196,10 @@ impl IndexingService {
             storage_resolver,
             split_cache,
             indexing_pipelines: Default::default(),
+            draining_pipelines: Vec::new(),
+            drain_all_waiters: Vec::new(),
+            drain_timeout: indexer_config.shutdown_drain_timeout(),
+            draining: false,
             latest_indexing_plan_id: String::new(),
             counters: Default::default(),
             max_concurrent_split_uploads: indexer_config.max_concurrent_split_uploads,
@@ -191,7 +215,7 @@ impl IndexingService {
     async fn detach_indexing_pipeline(
         &mut self,
         pipeline_uid: &PipelineUid,
-    ) -> Result<ActorHandle<IndexingPipeline>, IndexingError> {
+    ) -> Result<IndexingPipelineHandle, IndexingError> {
         let pipeline_handle = self
             .indexing_pipelines
             .remove(pipeline_uid)
@@ -200,7 +224,7 @@ impl IndexingService {
                 IndexingError::Internal(message)
             })?;
         self.counters.num_running_pipelines -= 1;
-        Ok(pipeline_handle.handle)
+        Ok(pipeline_handle)
     }
 
     async fn detach_merge_pipeline(
@@ -237,6 +261,14 @@ impl IndexingService {
         source_config: SourceConfig,
         pipeline_uid: PipelineUid,
     ) -> Result<IndexingPipelineId, IndexingError> {
+        if self.draining {
+            return Err(IndexingError::new_unavailable(
+                "indexing service and all of its pipelines are being drained, won't spawn new \
+                 pipelines"
+                    .to_string(),
+            ));
+        }
+
         let index_metadata = self.index_metadata(ctx, &index_id).await?;
         let pipeline_id = IndexingPipelineId {
             index_uid: index_metadata.index_uid.clone(),
@@ -358,11 +390,10 @@ impl IndexingService {
                     max_concurrent_split_uploads: self.max_concurrent_split_uploads,
                     event_broker: self.event_broker.clone(),
                 };
-                Some(self.get_or_create_merge_pipeline(
-                    merge_pipeline_params,
-                    immature_splits_opt,
-                    ctx,
-                )?)
+                let merge_planner_mailbox = self
+                    .get_or_create_merge_pipeline(merge_pipeline_params, immature_splits_opt, ctx)
+                    .await?;
+                Some(merge_planner_mailbox)
             } else {
                 None
             };
@@ -522,6 +553,18 @@ impl IndexingService {
         Ok(per_merge_pipeline_immature_splits)
     }
 
+    /// Whether the pipeline is still alive, attached or draining. A missing
+    /// pipeline counts as exited.
+    fn is_pipeline_alive(&self, pipeline_uid: PipelineUid) -> bool {
+        if let Some(pipeline_handle) = self.indexing_pipelines.get(&pipeline_uid) {
+            return !pipeline_handle.handle.state().is_exit();
+        }
+        self.draining_pipelines.iter().any(|pipeline_handle| {
+            pipeline_handle.pipeline_id.pipeline_uid == pipeline_uid
+                && !pipeline_handle.handle.state().is_exit()
+        })
+    }
+
     async fn handle_supervise(&mut self) -> Result<(), ActorExitStatus> {
         self.indexing_pipelines
             .retain(|pipeline_uid, pipeline_handle| {
@@ -543,9 +586,30 @@ impl IndexingService {
                     }
                 }
             });
+
+        // Draining pipelines exit on their own, reap the
+        // detached ones and complete the `DrainAllPipelines` replies if all
+        // of their pipelines are gone.
+        self.draining_pipelines
+            .retain(|pipeline_handle| !pipeline_handle.handle.state().is_exit());
+        if !self.drain_all_waiters.is_empty() {
+            let drain_all_waiters = std::mem::take(&mut self.drain_all_waiters);
+            for (mut pipeline_uids, reply) in drain_all_waiters {
+                pipeline_uids.retain(|pipeline_uid| self.is_pipeline_alive(*pipeline_uid));
+                if pipeline_uids.is_empty() {
+                    reply(());
+                } else {
+                    self.drain_all_waiters.push((pipeline_uids, reply));
+                }
+            }
+        }
+
+        // Draining pipelines may still publish splits until they exit: their
+        // merge pipelines must survive them.
         let merge_pipelines_to_retain: HashSet<MergePipelineId> = self
             .indexing_pipelines
             .values()
+            .chain(self.draining_pipelines.iter())
             .map(|pipeline_handle| pipeline_handle.pipeline_id.merge_pipeline_id())
             .collect();
 
@@ -603,16 +667,30 @@ impl IndexingService {
         Ok(())
     }
 
-    fn get_or_create_merge_pipeline(
+    async fn get_or_create_merge_pipeline(
         &mut self,
         merge_pipeline_params: MergePipelineParams,
         immature_splits_opt: Option<Vec<SplitMetadata>>,
         ctx: &ActorContext<Self>,
     ) -> Result<Mailbox<MergePlanner>, IndexingError> {
+        let doc_mapping_uid = merge_pipeline_params.doc_mapper.doc_mapping_uid();
         if let Some(merge_pipeline_handle) = self
             .merge_pipeline_handles
-            .get(&merge_pipeline_params.pipeline_id)
+            .get_mut(&merge_pipeline_params.pipeline_id)
         {
+            // if the doc mapping changed we restart the merge pipeline
+            if merge_pipeline_handle.doc_mapping_uid != doc_mapping_uid {
+                merge_pipeline_handle
+                    .handle
+                    .mailbox()
+                    .send_message(RestartWithParams(merge_pipeline_params))
+                    .await
+                    .map_err(|error| {
+                        let message = format!("failed to restart merge pipeline: {error}");
+                        IndexingError::Internal(message)
+                    })?;
+                merge_pipeline_handle.doc_mapping_uid = doc_mapping_uid;
+            }
             return Ok(merge_pipeline_handle.mailbox.clone());
         }
         let merge_pipeline_id = merge_pipeline_params.pipeline_id.clone();
@@ -623,6 +701,7 @@ impl IndexingService {
         let merge_pipeline_handle = MergePipelineHandle {
             mailbox: merge_planner_mailbox.clone(),
             handle: pipeline_handle,
+            doc_mapping_uid,
         };
         self.merge_pipeline_handles
             .insert(merge_pipeline_id, merge_pipeline_handle);
@@ -664,6 +743,15 @@ impl IndexingService {
         plan_request: ApplyIndexingPlanRequest,
         ctx: &ActorContext<Self>,
     ) -> Result<(), IndexingError> {
+        if self.draining {
+            // Reapplied plans would otherwise respawn the pipelines that just
+            // drained and exited, defeating the drain.
+            return Err(IndexingError::new_unavailable(
+                "indexing service and all of its pipelines are being drained, ignoring indexing \
+                 plan"
+                    .to_string(),
+            ));
+        }
         // Plan ids are ULIDs
         if plan_request.indexing_plan_id < self.latest_indexing_plan_id {
             info!(
@@ -816,12 +904,10 @@ impl IndexingService {
             .flat_map(|pipeline_uid| self.indexing_pipelines.get(pipeline_uid))
             .any(|pipeline_handle| pipeline_handle.pipeline_id.source_id == INGEST_API_SOURCE_ID);
 
+        let mut detached_pipeline_handles: Vec<IndexingPipelineHandle> = Vec::new();
         for pipeline_to_shutdown in pipelines_to_shutdown {
             match self.detach_indexing_pipeline(pipeline_to_shutdown).await {
-                Ok(pipeline_handle) => {
-                    // Killing the pipeline ensures that all the pipeline actors will stop.
-                    pipeline_handle.kill().await;
-                }
+                Ok(pipeline_handle) => detached_pipeline_handles.push(pipeline_handle),
                 Err(error) => {
                     // Just log the detach error, it can only come from a missing pipeline in the
                     // `indexing_pipeline_handles`.
@@ -832,6 +918,13 @@ impl IndexingService {
                     );
                 }
             }
+        }
+
+        // Keep a handle to the pipeline that are being drained so that in case of
+        // global shutdown we still wait for these ones.
+        for pipeline_handle in detached_pipeline_handles {
+            start_pipeline_drain(&pipeline_handle, self.drain_timeout).await;
+            self.draining_pipelines.push(pipeline_handle);
         }
         // If at least one ingest source has been removed, the related index has possibly been
         // deleted. Thus we run a garbage collect to remove queues of potentially deleted
@@ -929,6 +1022,84 @@ impl IndexingService {
     }
 }
 
+/// Drains every running indexing pipeline: it is meant
+/// to run right before the universe is torn down on node shutdown, so planned
+/// shutdowns publish and settle their in-flight batches instead of dropping
+/// them. The reply is deferred until the drained pipelines have all exited,
+/// without blocking the service.
+#[derive(Debug)]
+pub struct DrainAllPipelines;
+
+#[async_trait]
+impl DeferableReplyHandler<DrainAllPipelines> for IndexingService {
+    type Reply = ();
+
+    async fn handle_message(
+        &mut self,
+        _msg: DrainAllPipelines,
+        reply: impl FnOnce(()) + Send + Sync + 'static,
+        ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        self.draining = true;
+
+        let mut pipeline_uids: Vec<PipelineUid> = Vec::new();
+        for (pipeline_uid, pipeline_handle) in &self.indexing_pipelines {
+            start_pipeline_drain(pipeline_handle, self.drain_timeout).await;
+            pipeline_uids.push(*pipeline_uid);
+        }
+        // Some pipelines were potentially already draining when shutting down, e.g. in case
+        // of new indexing plans.
+        for pipeline_handle in &self.draining_pipelines {
+            if !pipeline_handle.handle.state().is_exit() {
+                pipeline_uids.push(pipeline_handle.pipeline_id.pipeline_uid);
+            }
+        }
+        if pipeline_uids.is_empty() {
+            reply(());
+            return Ok(());
+        }
+        info!(
+            num_pipelines = pipeline_uids.len(),
+            "draining indexing pipelines"
+        );
+
+        // Does a drain request was already sent?
+        let start_drain_supervise_loop = self.drain_all_waiters.is_empty();
+        self.drain_all_waiters
+            .push((pipeline_uids, Box::new(reply)));
+        // The normal supervise loop only ticks every `HEARTBEAT` (30s in
+        // production), which would delay the reply, and thus the node
+        // shutdown. Tick faster while waiters are pending.
+        if start_drain_supervise_loop {
+            ctx.schedule_self_msg(SUPERVISE_INTERVAL, DrainSuperviseLoop);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct DrainSuperviseLoop;
+
+#[async_trait]
+impl Handler<DrainSuperviseLoop> for IndexingService {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        _message: DrainSuperviseLoop,
+        ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        if self.drain_all_waiters.is_empty() {
+            return Ok(());
+        }
+        self.handle_supervise().await?;
+        if !self.drain_all_waiters.is_empty() {
+            ctx.schedule_self_msg(SUPERVISE_INTERVAL, DrainSuperviseLoop);
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Handler<ObservePipeline> for IndexingService {
     type Reply = Result<Observation<IndexingStatistics>, IndexingError>;
@@ -954,8 +1125,11 @@ impl Handler<DetachIndexingPipeline> for IndexingService {
         _ctx: &ActorContext<Self>,
     ) -> Result<Self::Reply, ActorExitStatus> {
         let pipeline_uid = msg.pipeline_id.pipeline_uid;
-        let detach_pipeline_result = self.detach_indexing_pipeline(&pipeline_uid).await;
-        Ok(detach_pipeline_result)
+        let detached_pipeline_result = self
+            .detach_indexing_pipeline(&pipeline_uid)
+            .await
+            .map(|v| v.handle);
+        Ok(detached_pipeline_result)
     }
 }
 
@@ -1059,30 +1233,39 @@ struct IndexingPipelineDiff {
     pipelines_to_spawn: Vec<IndexingTask>,
 }
 
+async fn start_pipeline_drain(pipeline: &IndexingPipelineHandle, drain_timeout: Duration) {
+    // await for the DrainPipeline handler so when the source does not opt into
+    // draining, the immediate teardown completes before replacement
+    // pipelines can spawn and overlap its consumers. Opted-in pipelines
+    // reply as soon as the drain is initiated.
+    let _ = pipeline.mailbox.ask(DrainPipeline { drain_timeout }).await;
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
     use std::path::Path;
     use std::time::Duration;
 
-    use quickwit_actors::{HEARTBEAT, Health, ObservationType, Supervisable, Universe};
+    use quickwit_actors::{AskError, HEARTBEAT, Health, ObservationType, Supervisable, Universe};
     use quickwit_cluster::{ChitchatTransport, create_cluster_for_test};
     use quickwit_common::ServiceStream;
     use quickwit_common::rand::append_random_suffix;
+    use quickwit_config::merge_policy_config::{MergePolicyConfig, StableLogMergePolicyConfig};
     use quickwit_config::{
         IngestApiConfig, KafkaSourceParams, SourceConfig, SourceInputFormat, SourceParams,
         VecSourceParams,
     };
     use quickwit_ingest::{CreateQueueIfNotExistsRequest, init_ingest_api};
     use quickwit_metastore::{
-        AddSourceRequestExt, CreateIndexRequestExt, ListIndexesMetadataResponseExt, Split,
-        metastore_for_test,
+        AddSourceRequestExt, CreateIndexRequestExt, ListIndexesMetadataResponseExt,
+        MetastoreServiceStreamSplitsExt, Split, UpdateIndexRequestExt, metastore_for_test,
     };
     use quickwit_proto::indexing::IndexingTask;
     use quickwit_proto::metastore::{
         AddSourceRequest, CreateIndexRequest, DeleteIndexRequest, IndexMetadataResponse,
         IndexesMetadataResponse, ListIndexesMetadataResponse, ListSplitsResponse,
-        MockMetastoreService,
+        MockMetastoreService, UpdateIndexRequest,
     };
 
     use super::*;
@@ -1222,6 +1405,85 @@ mod tests {
         let observation = indexing_service_handle.process_pending_and_observe().await;
         assert_eq!(observation.num_running_pipelines, 0);
         assert_eq!(observation.num_running_merge_pipelines, 0);
+        universe.assert_quit().await;
+    }
+
+    #[tokio::test]
+    async fn test_indexing_service_drain_all_pipelines() {
+        quickwit_common::setup_logging_for_test();
+        let transport = ChitchatTransport::default();
+        let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
+            .await
+            .unwrap();
+        let metastore = metastore_for_test();
+
+        let index_id = append_random_suffix("test-indexing-service");
+        let index_uri = format!("ram:///indexes/{index_id}");
+        let index_config = IndexConfig::for_test(&index_id, &index_uri);
+        let create_index_request =
+            CreateIndexRequest::try_from_index_config(&index_config).unwrap();
+        let index_uid: IndexUid = metastore
+            .create_index(create_index_request)
+            .await
+            .unwrap()
+            .index_uid()
+            .clone();
+        let source_config = SourceConfig {
+            source_id: "test-indexing-service--source".to_string(),
+            num_pipelines: NonZeroUsize::MIN,
+            enabled: true,
+            source_params: SourceParams::void(),
+            transform_config: None,
+            input_format: SourceInputFormat::Json,
+        };
+        let add_source_request =
+            AddSourceRequest::try_from_source_config(index_uid, &source_config).unwrap();
+        metastore.add_source(add_source_request).await.unwrap();
+
+        let universe = Universe::with_accelerated_time();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (indexing_service, indexing_service_handle) =
+            spawn_indexing_service_for_test(temp_dir.path(), &universe, metastore, cluster).await;
+        indexing_service
+            .ask_for_res(SpawnPipeline {
+                index_id: index_id.clone(),
+                source_config: source_config.clone(),
+                pipeline_uid: PipelineUid::for_test(0u128),
+            })
+            .await
+            .unwrap();
+
+        // The reply is deferred until the pipeline has exited. The void source
+        // does not opt into draining, so the pipeline is torn down right away.
+        indexing_service.ask(DrainAllPipelines).await.unwrap();
+        let observation = indexing_service_handle.observe().await;
+        assert_eq!(observation.num_running_pipelines, 0);
+        assert_eq!(observation.num_successful_pipelines, 1);
+
+        // A draining service accepts neither new pipelines nor indexing plans.
+        let spawn_error = indexing_service
+            .ask_for_res(SpawnPipeline {
+                index_id,
+                source_config,
+                pipeline_uid: PipelineUid::for_test(1u128),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            spawn_error,
+            AskError::ErrorReply(IndexingError::Unavailable(_))
+        ));
+        let apply_plan_error = indexing_service
+            .ask_for_res(ApplyIndexingPlanRequest {
+                indexing_tasks: Vec::new(),
+                indexing_plan_id: "01ARZ3NDEKTSV4RRFFQ69G5FA1".to_string(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            apply_plan_error,
+            AskError::ErrorReply(IndexingError::Unavailable(_))
+        ));
         universe.assert_quit().await;
     }
 
@@ -1986,6 +2248,124 @@ mod tests {
                 .handle
                 .check_health(true))
         }
+    }
+
+    #[tokio::test]
+    async fn test_indexing_service_restarts_merge_pipeline_on_doc_mapping_update() {
+        quickwit_common::setup_logging_for_test();
+        let transport = ChitchatTransport::default();
+        let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
+            .await
+            .unwrap();
+        let metastore = metastore_for_test();
+
+        let index_id = append_random_suffix("test-indexing-service-doc-mapping-update");
+        let index_uri = format!("ram:///indexes/{index_id}");
+        let mut index_config = IndexConfig::for_test(&index_id, &index_uri);
+        index_config.doc_mapping.tag_fields.clear();
+        index_config.indexing_settings.merge_policy =
+            MergePolicyConfig::StableLog(StableLogMergePolicyConfig {
+                merge_factor: 2,
+                max_merge_factor: 2,
+                ..Default::default()
+            });
+
+        let void_source_config = SourceConfig {
+            source_id: "test-source".to_string(),
+            num_pipelines: NonZeroUsize::MIN,
+            enabled: true,
+            source_params: SourceParams::void(),
+            transform_config: None,
+            input_format: SourceInputFormat::Json,
+        };
+        let create_index_request = CreateIndexRequest::try_from_index_and_source_configs(
+            &index_config,
+            std::slice::from_ref(&void_source_config),
+        )
+        .unwrap();
+        let index_uid: IndexUid = metastore
+            .create_index(create_index_request)
+            .await
+            .unwrap()
+            .index_uid()
+            .clone();
+
+        let universe = Universe::with_accelerated_time();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (indexing_service, indexing_service_handle) =
+            spawn_indexing_service_for_test(temp_dir.path(), &universe, metastore.clone(), cluster)
+                .await;
+
+        indexing_service
+            .ask_for_res(SpawnPipeline {
+                index_id: index_id.clone(),
+                source_config: void_source_config.clone(),
+                pipeline_uid: PipelineUid::for_test(0u128),
+            })
+            .await
+            .unwrap();
+
+        index_config.doc_mapping.doc_mapping_uid = DocMappingUid::random();
+        index_config
+            .doc_mapping
+            .tag_fields
+            .insert("owner".to_string());
+        let update_index_request = UpdateIndexRequest::try_from_updates(
+            index_uid.clone(),
+            &index_config.doc_mapping,
+            &index_config.indexing_settings,
+            &index_config.ingest_settings,
+            &index_config.search_settings,
+            &index_config.retention_policy_opt,
+        )
+        .unwrap();
+        metastore.update_index(update_index_request).await.unwrap();
+
+        for pipeline_ord in 1..=2u128 {
+            let doc = r#"{"timestamp": 1631072713, "body": "hello", "owner": "alice"}"#;
+            let source_config = SourceConfig {
+                source_params: SourceParams::Vec(VecSourceParams {
+                    docs: vec![doc.into()],
+                    batch_num_docs: 10,
+                    partition: format!("partition-{pipeline_ord}"),
+                }),
+                ..void_source_config.clone()
+            };
+            indexing_service
+                .ask_for_res(SpawnPipeline {
+                    index_id: index_id.clone(),
+                    source_config,
+                    pipeline_uid: PipelineUid::for_test(pipeline_ord),
+                })
+                .await
+                .unwrap();
+        }
+
+        let mut merged_split_opt: Option<SplitMetadata> = None;
+        for _ in 0..600 {
+            let list_splits_request =
+                ListSplitsRequest::try_from_index_uid(index_uid.clone()).unwrap();
+            merged_split_opt = metastore
+                .list_splits(list_splits_request)
+                .await
+                .unwrap()
+                .collect_splits_metadata()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|split_metadata| split_metadata.num_merge_ops > 0);
+            if merged_split_opt.is_some() {
+                break;
+            }
+            universe.sleep(Duration::from_secs(1)).await;
+        }
+        let merged_split = merged_split_opt.expect("the two splits should be merged");
+        assert_eq!(merged_split.num_docs, 2);
+        assert!(merged_split.tags.contains("owner:alice"));
+
+        let observation = indexing_service_handle.observe().await;
+        assert_eq!(observation.num_running_merge_pipelines, 1);
+        universe.quit().await;
     }
 
     #[tokio::test]
