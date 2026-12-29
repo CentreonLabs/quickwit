@@ -58,6 +58,7 @@ use tokio::time;
 use tracing::{Instrument, Span, debug, info, warn};
 
 use crate::actors::DocProcessor;
+use crate::models::RawDoc;
 use crate::source::{
     BATCH_NUM_BYTES_LIMIT, BatchBuilder, EMIT_BATCHES_TIMEOUT, Source, SourceContext,
     SourceRuntime, TypedSourceFactory,
@@ -195,10 +196,14 @@ impl NatsSource {
         message: jetstream::Message,
         batch: &mut BatchBuilder,
     ) -> anyhow::Result<()> {
-        let stream_sequence = message
+        let message_info = message
             .info()
-            .map_err(|error| anyhow!("failed to parse NATS message metadata: {error}"))?
-            .stream_sequence;
+            .map_err(|error| anyhow!("failed to parse NATS message metadata: {error}"))?;
+        let stream_sequence = message_info.stream_sequence;
+        // The time the stream stored the message, not the time we pulled it: the consumer backlog
+        // must count towards the time to search.
+        let arrival_timestamp_millis =
+            (message_info.published.unix_timestamp_nanos() / 1_000_000) as i64;
         let batch_span = Span::current();
         let message_span =
             remote_parented_span(&message, stream_sequence, &self.source_runtime, &batch_span);
@@ -214,7 +219,10 @@ impl NatsSource {
             warn!("message received from NATS was empty");
             self.state.num_invalid_messages += 1;
         } else {
-            batch.add_doc(doc);
+            batch.add_raw_doc(RawDoc {
+                doc,
+                arrival_timestamp_millis_opt: Some(arrival_timestamp_millis),
+            });
         }
         let from_position = if self.delivery_counter == 0 {
             Position::Beginning
@@ -1014,6 +1022,17 @@ mod nats_broker_tests {
 
         let subject = format!("{stream}.logs");
         let expected_docs = publish_docs(&jetstream_ctx, &subject, 0..10).await;
+        let mut expected_arrival_timestamps = Vec::new();
+        let stream_handle = jetstream_ctx.get_stream(&stream).await.unwrap();
+        for stream_sequence in 1..=10 {
+            let stored_message = stream_handle
+                .get_raw_message(stream_sequence)
+                .await
+                .unwrap();
+            let arrival_timestamp_millis =
+                (stored_message.time.unix_timestamp_nanos() / 1_000_000) as i64;
+            expected_arrival_timestamps.push(Some(arrival_timestamp_millis));
+        }
 
         let index_id = append_random_suffix("test-nats-source--durable--index");
         let source_config = get_durable_source_config(&stream, consumer_name);
@@ -1027,6 +1046,13 @@ mod nats_broker_tests {
         let batches: Vec<RawDocBatch> = doc_processor_inbox.drain_for_test_typed();
         let batch = merge_doc_batches(batches);
         assert_eq!(batch.docs_for_test(), expected_docs);
+        let mut arrival_timestamps: Vec<Option<i64>> = batch
+            .docs
+            .iter()
+            .map(|raw_doc| raw_doc.arrival_timestamp_millis_opt)
+            .collect();
+        arrival_timestamps.sort();
+        assert_eq!(arrival_timestamps, expected_arrival_timestamps);
         // Positions are synthetic delivery counters on a per-pipeline
         // partition, not stream sequences.
         assert_eq!(batch.checkpoint_delta.num_partitions(), 1);
