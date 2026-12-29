@@ -1392,7 +1392,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_indexing_service_drain_all_pipelines() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let transport = ChitchatTransport::default();
         let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
             .await
