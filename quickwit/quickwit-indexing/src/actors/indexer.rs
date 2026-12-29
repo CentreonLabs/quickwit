@@ -56,7 +56,7 @@ use crate::docs_clustering::{DocIdClusterer, Fingerprinter};
 use crate::metrics::SPLIT_BUILDERS;
 use crate::models::{
     CommitTrigger, EmptySplit, IndexedSplitBatchBuilder, IndexedSplitBuilder, NewPublishLock,
-    ProcessedDoc, ProcessedDocBatch, PublishLock,
+    ProcessedDoc, ProcessedDocBatch, PublishLock, SplitBatchContext,
 };
 
 // Random partition ID used to gather partitions exceeding the maximum number of partitions.
@@ -238,6 +238,7 @@ impl IndexerState {
             indexed_splits: FnvHashMap::with_capacity_and_hasher(250, Default::default()),
             other_indexed_split_opt: None,
             checkpoint_delta,
+            min_arrival_timestamp_millis_opt: None,
             publish_lock,
             last_delete_opstamp,
             memory_usage: GaugeGuard::new(&IN_FLIGHT_INDEX_WRITER, 0.0),
@@ -282,6 +283,7 @@ impl IndexerState {
     ) -> Result<(), ActorExitStatus> {
         let IndexingWorkbench {
             checkpoint_delta,
+            min_arrival_timestamp_millis_opt,
             indexed_splits,
             other_indexed_split_opt,
             publish_lock,
@@ -309,7 +311,14 @@ impl IndexerState {
                 timestamp_opt,
                 partition,
                 num_bytes,
+                arrival_timestamp_millis_opt,
             } = doc;
+            if let Some(arrival_timestamp_millis) = arrival_timestamp_millis_opt {
+                let min_timestamp = min_arrival_timestamp_millis_opt
+                    .unwrap_or(arrival_timestamp_millis)
+                    .min(arrival_timestamp_millis);
+                *min_arrival_timestamp_millis_opt = Some(min_timestamp);
+            }
             counters.num_docs_in_workbench += 1;
             let (indexed_split, split_created) = self.get_or_create_indexed_split(
                 partition,
@@ -330,7 +339,7 @@ impl IndexerState {
             let split_doc_id = indexed_split.split_attrs.num_docs as DocId;
             indexed_split.split_attrs.num_docs += 1;
             if let Some(doc_id_clusterer) = indexed_split.doc_id_clusterer_opt.as_mut() {
-                doc_id_clusterer.push(fingerprint_opt, split_doc_id);
+                doc_id_clusterer.push(fingerprint_opt, split_doc_id, num_bytes as u64);
             }
             if let Some(timestamp) = timestamp_opt {
                 record_timestamp(timestamp, &mut indexed_split.split_attrs.time_range);
@@ -361,6 +370,7 @@ struct IndexingWorkbench {
     other_indexed_split_opt: Option<IndexedSplitBuilder>,
 
     checkpoint_delta: IndexCheckpointDelta,
+    min_arrival_timestamp_millis_opt: Option<i64>,
     publish_lock: PublishLock,
     // On workbench creation, we fetch from the metastore the last delete task opstamp.
     // We use this value to set the `delete_opstamp` of the workbench splits.
@@ -642,6 +652,7 @@ impl Indexer {
             indexed_splits,
             other_indexed_split_opt,
             checkpoint_delta,
+            min_arrival_timestamp_millis_opt,
             publish_lock,
             batch_parent_span,
             memory_usage,
@@ -689,10 +700,14 @@ impl Indexer {
             &self.index_serializer_mailbox,
             IndexedSplitBatchBuilder {
                 splits,
-                checkpoint_delta_opt: Some(checkpoint_delta),
-                publish_lock,
+                context: SplitBatchContext {
+                    checkpoint_delta_opt: Some(checkpoint_delta),
+                    min_arrival_timestamp_millis_opt,
+                    publish_lock,
+                    merge_task_opt: None,
+                    batch_parent_span,
+                },
                 commit_trigger,
-                batch_parent_span,
                 memory_usage,
                 _split_builders_guard: split_builders_guard,
             },
@@ -831,6 +846,7 @@ mod tests {
                         timestamp_opt: Some(DateTime::from_timestamp_secs(1_662_529_435)),
                         partition: 1,
                         num_bytes: 30,
+                        arrival_timestamp_millis_opt: Some(2_000),
                     },
                     ProcessedDoc {
                         doc: doc!(
@@ -841,6 +857,7 @@ mod tests {
                         timestamp_opt: Some(DateTime::from_timestamp_secs(1_662_529_435)),
                         partition: 1,
                         num_bytes: 30,
+                        arrival_timestamp_millis_opt: None,
                     },
                 ],
                 SourceCheckpointDelta::from_range(4..6),
@@ -859,6 +876,7 @@ mod tests {
                         timestamp_opt: Some(DateTime::from_timestamp_secs(1_662_529_435i64)),
                         partition: 1,
                         num_bytes: 30,
+                        arrival_timestamp_millis_opt: Some(1_000),
                     },
                     ProcessedDoc {
                         doc: doc!(
@@ -869,6 +887,7 @@ mod tests {
                         timestamp_opt: Some(DateTime::from_timestamp_secs(1_662_529_435)),
                         partition: 1,
                         num_bytes: 30,
+                        arrival_timestamp_millis_opt: Some(3_000),
                     },
                 ],
                 SourceCheckpointDelta::from_range(6..8),
@@ -886,6 +905,8 @@ mod tests {
                     timestamp_opt: Some(DateTime::from_timestamp_secs(1_662_529_435)),
                     partition: 1,
                     num_bytes: 30,
+                    // Goes to the next workbench, so it must not lower the emitted minimum.
+                    arrival_timestamp_millis_opt: Some(500),
                 }],
                 SourceCheckpointDelta::from_range(8..9),
                 false,
@@ -910,12 +931,13 @@ mod tests {
         for split in batch.splits.iter() {
             assert_eq!(split.split_attrs.delete_opstamp, last_delete_opstamp);
         }
-        let index_checkpoint = batch.checkpoint_delta_opt.unwrap();
+        let index_checkpoint = batch.context.checkpoint_delta_opt.unwrap();
         assert_eq!(index_checkpoint.source_id, "test-source");
         assert_eq!(
             index_checkpoint.source_delta,
             SourceCheckpointDelta::from_range(4..8)
         );
+        assert_eq!(batch.context.min_arrival_timestamp_millis_opt, Some(1_000));
         batch.splits.into_iter().next().unwrap().finalize()?;
         universe.assert_quit().await;
         Ok(())
@@ -973,6 +995,7 @@ mod tests {
                 timestamp_opt: None,
                 partition: 0,
                 num_bytes,
+                arrival_timestamp_millis_opt: None,
             }
         };
         for i in 0..10_000 {
@@ -1053,6 +1076,7 @@ mod tests {
                             timestamp_opt: Some(DateTime::from_timestamp_secs(1_662_529_435)),
                             partition: 1,
                             num_bytes: 30,
+                            arrival_timestamp_millis_opt: None,
                         }],
                         SourceCheckpointDelta::from_range(position..position + 1),
                         false,
@@ -1133,6 +1157,7 @@ mod tests {
                     timestamp_opt: Some(DateTime::from_timestamp_secs(1_662_529_435)),
                     partition: 1,
                     num_bytes: 30,
+                    arrival_timestamp_millis_opt: None,
                 }],
                 SourceCheckpointDelta::from_range(8..9),
                 false,
@@ -1222,6 +1247,7 @@ mod tests {
                     timestamp_opt: Some(DateTime::from_timestamp_secs(1_662_529_435)),
                     partition: 1,
                     num_bytes: 30,
+                    arrival_timestamp_millis_opt: None,
                 }],
                 SourceCheckpointDelta::from_range(8..9),
                 false,
@@ -1307,6 +1333,7 @@ mod tests {
                 timestamp_opt: None,
                 partition: 0,
                 num_bytes: 5,
+                arrival_timestamp_millis_opt: None,
             },
             ProcessedDoc {
                 doc: doc!(body_field=>"second"),
@@ -1314,6 +1341,7 @@ mod tests {
                 timestamp_opt: None,
                 partition: 0,
                 num_bytes: 6,
+                arrival_timestamp_millis_opt: None,
             },
             ProcessedDoc {
                 doc: doc!(body_field=>"third"),
@@ -1321,6 +1349,7 @@ mod tests {
                 timestamp_opt: None,
                 partition: 0,
                 num_bytes: 5,
+                arrival_timestamp_millis_opt: None,
             },
             ProcessedDoc {
                 doc: doc!(body_field=>"fourth"),
@@ -1328,6 +1357,7 @@ mod tests {
                 timestamp_opt: None,
                 partition: 0,
                 num_bytes: 6,
+                arrival_timestamp_millis_opt: None,
             },
             ProcessedDoc {
                 doc: doc!(body_field=>"fifth"),
@@ -1335,6 +1365,7 @@ mod tests {
                 timestamp_opt: None,
                 partition: 0,
                 num_bytes: 5,
+                arrival_timestamp_millis_opt: None,
             },
         ];
         indexer_mailbox
@@ -1428,6 +1459,7 @@ mod tests {
                         timestamp_opt: None,
                         partition: 1,
                         num_bytes: 30,
+                        arrival_timestamp_millis_opt: None,
                     },
                     ProcessedDoc {
                         doc: doc!(
@@ -1438,6 +1470,7 @@ mod tests {
                         timestamp_opt: None,
                         partition: 3,
                         num_bytes: 30,
+                        arrival_timestamp_millis_opt: None,
                     },
                 ],
                 SourceCheckpointDelta::from_range(8..9),
@@ -1525,6 +1558,7 @@ mod tests {
                         timestamp_opt: None,
                         partition,
                         num_bytes: 30,
+                        arrival_timestamp_millis_opt: None,
                     }],
                     SourceCheckpointDelta::from_range(partition..partition + 1),
                     false,
@@ -1605,6 +1639,7 @@ mod tests {
                         timestamp_opt: None,
                         partition: 0,
                         num_bytes: 30,
+                        arrival_timestamp_millis_opt: None,
                     }],
                     SourceCheckpointDelta::from_range(0..1),
                     false,
@@ -1623,9 +1658,15 @@ mod tests {
             index_serializer_inbox.drain_for_test_typed();
         assert_eq!(index_serializer_messages.len(), 2);
         assert_eq!(index_serializer_messages[0].splits.len(), 1);
-        assert_eq!(index_serializer_messages[0].publish_lock, first_lock);
+        assert_eq!(
+            index_serializer_messages[0].context.publish_lock,
+            first_lock
+        );
         assert_eq!(index_serializer_messages[1].splits.len(), 1);
-        assert_eq!(index_serializer_messages[1].publish_lock, second_lock);
+        assert_eq!(
+            index_serializer_messages[1].context.publish_lock,
+            second_lock
+        );
         universe.assert_quit().await;
     }
 
@@ -1678,6 +1719,7 @@ mod tests {
                     timestamp_opt: None,
                     partition: 0,
                     num_bytes: 30,
+                    arrival_timestamp_millis_opt: None,
                 }],
                 SourceCheckpointDelta::from_range(0..1),
                 false,
@@ -1736,6 +1778,7 @@ mod tests {
                     timestamp_opt: None,
                     partition: 0,
                     num_bytes: 30,
+                    arrival_timestamp_millis_opt: None,
                 }],
                 SourceCheckpointDelta::from_range(0..1),
                 true,
