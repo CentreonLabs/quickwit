@@ -941,7 +941,9 @@ mod nats_broker_tests {
                 .extend(batch.checkpoint_delta)
                 .unwrap();
         }
-        merged_batch.docs.sort();
+        merged_batch
+            .docs
+            .sort_by(|left, right| left.doc.cmp(&right.doc));
         merged_batch
     }
 
@@ -1024,7 +1026,7 @@ mod nats_broker_tests {
 
         let batches: Vec<RawDocBatch> = doc_processor_inbox.drain_for_test_typed();
         let batch = merge_doc_batches(batches);
-        assert_eq!(batch.docs, expected_docs);
+        assert_eq!(batch.docs_for_test(), expected_docs);
         // Positions are synthetic delivery counters on a per-pipeline
         // partition, not stream sequences.
         assert_eq!(batch.checkpoint_delta.num_partitions(), 1);
@@ -1223,7 +1225,7 @@ mod nats_broker_tests {
             .into_iter()
             .chain(doc_processor_inbox_2.drain_for_test_typed::<RawDocBatch>())
         {
-            all_docs.extend(batch.docs);
+            all_docs.extend(batch.docs_for_test());
         }
         all_docs.sort();
         assert_eq!(all_docs, expected_docs);
@@ -1273,7 +1275,7 @@ mod nats_broker_tests {
         let batches: Vec<RawDocBatch> = doc_processor_inbox_2.drain_for_test_typed();
         // A message can be redelivered more than once if the test straddles
         // several `ack_wait` windows.
-        let mut redelivered_docs = merge_doc_batches(batches).docs;
+        let mut redelivered_docs = merge_doc_batches(batches).docs_for_test();
         redelivered_docs.dedup();
         assert_eq!(redelivered_docs, expected_docs);
 
@@ -1399,7 +1401,7 @@ mod nats_broker_tests {
         wait_for_processed_messages(&source_handle_2, 10, Duration::from_secs(20)).await;
 
         let batches: Vec<RawDocBatch> = doc_processor_inbox_2.drain_for_test_typed();
-        assert_eq!(merge_doc_batches(batches).docs, expected_docs);
+        assert_eq!(merge_doc_batches(batches).docs_for_test(), expected_docs);
 
         source_handle_2.quit().await;
         jetstream_ctx.delete_stream(&stream).await.unwrap();
@@ -1519,7 +1521,7 @@ mod nats_broker_tests {
 
         let batches: Vec<RawDocBatch> = doc_processor_inbox.drain_for_test_typed();
         let batch = merge_doc_batches(batches);
-        assert_eq!(batch.docs, valid_docs);
+        assert_eq!(batch.docs_for_test(), valid_docs);
 
         // The checkpoint covers the empty message too, and truncating acks it
         // along with the valid ones.
